@@ -1,0 +1,897 @@
+// Copyright 2025 MinIO Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package minlz
+
+import (
+	"fmt"
+	"math/bits"
+	"sync"
+)
+
+// pools with hash tables for best encoding.
+var (
+	encBestLPool sync.Pool
+	encBestSPool sync.Pool
+)
+
+// encodeBlockBest encodes a non-empty src to a guaranteed-large-enough dst. It
+// assumes that the varint-encoded length of the decompressed bytes has already
+// been written.
+//
+// It also assumes that:
+//
+//	len(dst) >= MaxEncodedLen(len(src)) &&
+//	minNonLiteralBlockSize <= len(src) && len(src) <= maxBlockSize
+func encodeBlockBest(dst, src []byte) (d int) {
+	// Initialize the hash tables.
+	const (
+		// Long hash matches.
+		lTableBits    = 20
+		maxLTableSize = 1 << lTableBits
+
+		// Short hash matches.
+		sTableBits    = 18
+		maxSTableSize = 1 << sTableBits
+
+		inputMargin = 8 + 2
+
+		debug = debugEncode
+	)
+
+	// sLimit is when to stop looking for offset/length copies. The inputMargin
+	// lets us use a fast path for emitLiteral in the main loop, while we are
+	// looking for copies.
+	sLimit := len(src) - inputMargin
+	if len(src) < minNonLiteralBlockSize {
+		return 0
+	}
+
+	var lTable *[maxLTableSize]uint64
+	if t := encBestLPool.Get(); t != nil {
+		lTable = t.(*[maxLTableSize]uint64)
+		*lTable = [maxLTableSize]uint64{}
+	} else {
+		lTable = new([maxLTableSize]uint64)
+	}
+	defer encBestLPool.Put(lTable)
+
+	var sTable *[maxSTableSize]uint64
+	if t := encBestSPool.Get(); t != nil {
+		sTable = t.(*[maxSTableSize]uint64)
+		*sTable = [maxSTableSize]uint64{}
+	} else {
+		sTable = new([maxSTableSize]uint64)
+	}
+	defer encBestSPool.Put(sTable)
+
+	// var lTable [maxLTableSize]uint64
+	// var sTable [maxSTableSize]uint64
+
+	// Bail if we can't compress to at least this.
+	dstLimit := len(src) - 5
+
+	// nextEmit is where in src the next emitLiteral should start from.
+	nextEmit := 0
+
+	// The encoded form must start with a literal, as there are no previous
+	// bytes to copy, so we start looking for hash matches at s == 1.
+	s := 1
+	repeat := 1
+	cv := load64(src, s)
+
+	// We search for a repeat at -1, but don't output repeats when nextEmit == 0
+	const lowbitMask = 0xffffffff
+	getCur := func(x uint64) int {
+		return int(x & lowbitMask)
+	}
+	getPrev := func(x uint64) int {
+		return int(x >> 32)
+	}
+	const maxSkip = 64
+
+	type match struct {
+		offset  int
+		s       int
+		length  int
+		score   int
+		rep     bool
+		nextrep bool
+	}
+	var best match
+
+	// extend updates best with the match at offset, whose first n bytes the caller has checked.
+	// The checks are left to the inlined callers, since they reject most candidates.
+	// A match has too many fields to be kept in registers, so it is built from locals.
+	extend := func(offset, s, n int, rep bool) {
+		if debug && s == offset {
+			panic(offset)
+		}
+		mOffset, mS, end := offset, s, offset+n
+		s += n
+
+		for s < len(src) {
+			if len(src)-s < 8 {
+				if src[s] == src[end] {
+					end++
+					s++
+					continue
+				}
+				break
+			}
+			if diff := load64(src, s) ^ load64(src, end); diff != 0 {
+				end += bits.TrailingZeros64(diff) >> 3
+				break
+			}
+			s += 8
+			end += 8
+		}
+		// Extend back...
+		for mS > nextEmit && mOffset > 0 {
+			if src[mOffset-1] != src[mS-1] {
+				break
+			}
+			mS--
+			mOffset--
+		}
+		length := end - mOffset
+
+		// Matches that are longer forward are penalized since we must emit it as a literal.
+		ll := mS - nextEmit
+		// Bigger score is better.
+		// -mS indicates the base cost.
+		score := length - emitLiteralSizeN(ll) - mS
+		if rep {
+			score -= emitRepeatSize(length)
+		} else {
+			dist := mS - mOffset
+			if ll > 0 && dist > 1024 {
+				// Check for fused discount
+				if ll <= maxCopy2Lits && dist < 65536+63 && length <= copy2LitMaxLen {
+					// 1-4 Literals can be embedded in copy2 without cost.
+					score++
+				} else if ll <= maxCopy3Lits {
+					// 0-3 Literals can be embedded in copy3 without cost.
+					score++
+				}
+			}
+			score -= emitCopySize(dist, length)
+			if score <= -mS {
+				// Eliminate if no savings, we might find a better one.
+				return
+			}
+		}
+		nextrep := false
+		if mS+length < sLimit {
+			const checkoff = 1
+			nextrep = load32(src, mS+length+checkoff) == load32(src, mOffset+length+checkoff)
+		}
+
+		if best.length != 0 {
+			if best.score != score {
+				if best.score > score {
+					return
+				}
+			} else if best.s != mS {
+				// Pick whichever starts the earliest,
+				// we can probably find a match right away
+				if best.s < mS {
+					return
+				}
+			} else if best.nextrep != nextrep {
+				// If one is a good repeat candidate, pick it.
+				if best.nextrep {
+					return
+				}
+			} else if best.offset > mOffset {
+				// Pick the smallest distance offset.
+				return
+			}
+		}
+		// By field, since a match literal is built in a temporary and copied.
+		best.offset, best.s, best.length, best.score, best.rep, best.nextrep = mOffset, mS, length, score, rep, nextrep
+	}
+	matchAt := func(offset, s int, first uint32) {
+		// Don't retest if we have the same offset.
+		if s > offset && s-offset < maxCopy3Offset && (best.length == 0 || best.s-best.offset != s-offset) && load32(src, offset) == first {
+			extend(offset, s, 4, false)
+		}
+	}
+	matchAtRepeat := func(offset, s int, first uint32) {
+		// 2 gives close to no improvement,
+		// since it may just give 'literal -> len 2 repeat -> literal' section.
+		// which eats up the gains in overhead.
+		// 3 gives pretty consistent improvement
+		const checkbytes = 3
+		const mask = 1<<(8*checkbytes) - 1
+		// Don't retest if we already have a repeat
+		if !best.rep && load32(src, offset)&mask == first&mask {
+			extend(offset, s, checkbytes, true)
+		}
+	}
+
+	if debugEncode {
+		fmt.Println("encodeBlockBest: Starting encode")
+	}
+	for {
+		best = match{}
+		for {
+			// Next src position to check
+			nextS := (s-nextEmit)>>8 + 1
+			if nextS > maxSkip {
+				nextS = s + maxSkip
+			} else {
+				nextS += s
+			}
+			if nextS > sLimit {
+				goto emitRemainder
+			}
+			hashL := hash8(cv, lTableBits)
+			hashS := hash4(cv, sTableBits)
+			candidateL := lTable[hashL]
+			candidateS := sTable[hashS]
+
+			matchAt(getCur(candidateL), s, uint32(cv))
+			matchAt(getPrev(candidateL), s, uint32(cv))
+			matchAt(getCur(candidateS), s, uint32(cv))
+			matchAt(getPrev(candidateS), s, uint32(cv))
+			{
+				matchAtRepeat(s-repeat, s, uint32(cv))
+				matchAtRepeat(s-repeat+1, s+1, uint32(cv>>8))
+
+				if best.length > 0 {
+					hashS := hash4(cv>>8, sTableBits)
+					// s+1
+					nextShort := sTable[hashS]
+					sFwd := s + 1
+					cv := load64(src, sFwd)
+					hashL := hash8(cv, lTableBits)
+					nextLong := lTable[hashL]
+					matchAt(getCur(nextShort), sFwd, uint32(cv))
+					matchAt(getPrev(nextShort), sFwd, uint32(cv))
+					matchAt(getCur(nextLong), sFwd, uint32(cv))
+					matchAt(getPrev(nextLong), sFwd, uint32(cv))
+
+					// s+2
+					if true {
+						sFwd++
+						cv = load64(src, sFwd)
+						hashL := hash8(cv, lTableBits)
+						nextLong = lTable[hashL]
+
+						// Repeat at + 2
+						matchAtRepeat(sFwd-repeat, sFwd, uint32(cv))
+						if true {
+							hashS := hash4(cv, sTableBits)
+							nextShort = sTable[hashS]
+							matchAt(getCur(nextShort), sFwd, uint32(cv))
+							matchAt(getPrev(nextShort), sFwd, uint32(cv))
+						}
+						matchAt(getCur(nextLong), sFwd, uint32(cv))
+						matchAt(getPrev(nextLong), sFwd, uint32(cv))
+					}
+
+					// Search for a match at best match end, see if that is better.
+					// Allow some bytes at the beginning to mismatch.
+					// Sweet spot is around 1-2 bytes, but depends on input.
+					// The skipped bytes are tested in Extend backwards,
+					// and still picked up as part of the match if they do.
+					const skipBeginning = 2
+					const skipEnd = 1
+					if sAt := best.s + best.length - skipEnd; sAt < sLimit {
+
+						sBack := best.s + skipBeginning - skipEnd
+						backL := best.length - skipBeginning
+						// Load initial values
+						cv = load64(src, sBack)
+
+						// Grab candidates...
+						next := lTable[hash8(load64(src, sAt), lTableBits)]
+
+						if checkAt := getCur(next) - backL; checkAt > 0 {
+							matchAt(checkAt, sBack, uint32(cv))
+						}
+						if checkAt := getPrev(next) - backL; checkAt > 0 {
+							matchAt(checkAt, sBack, uint32(cv))
+						}
+						// Quite small gain, but generally a benefit on very compressible material.
+						if true {
+							next = sTable[hash4(load64(src, sAt), sTableBits)]
+							if checkAt := getCur(next) - backL; checkAt > 0 {
+								matchAt(checkAt, sBack, uint32(cv))
+							}
+							if checkAt := getPrev(next) - backL; checkAt > 0 {
+								matchAt(checkAt, sBack, uint32(cv))
+							}
+						}
+					}
+				}
+			}
+
+			// Update table
+			lTable[hashL] = uint64(s) | candidateL<<32
+			sTable[hashS] = uint64(s) | candidateS<<32
+
+			if best.length > 0 {
+				break
+			}
+
+			cv = load64(src, nextS)
+			s = nextS
+		}
+		startIdx := s + 1
+		s = best.s
+
+		if debug && best.offset >= s {
+			panic(fmt.Errorf("t %d >= s %d", best.offset, s))
+		}
+		// Bail if we exceed the maximum size.
+		if d+(s-nextEmit) > dstLimit {
+			return 0
+		}
+
+		base := s
+		offset := s - best.offset
+		s += best.length
+		// Bail if the match is equal or worse to the encoding.
+		if !best.rep && best.length <= 4 {
+			if offset > 65535 ||
+				// Output will almost always be the same, and decoding will be slightly slower.
+				// We might find a better match before end of these 4 bytes.
+				(offset > maxCopy1Offset && offset <= maxCopy2Offset && base-nextEmit > maxCopy2Lits) {
+				s = startIdx + 1
+				if s >= sLimit {
+					goto emitRemainder
+				}
+				cv = load64(src, s)
+				continue
+			}
+		}
+		// The size check above leaves out the literal header and the operation, up to 11 bytes,
+		// and the asm emitters store 1 byte past what they return.
+		// When they could end past dst, emit to a scratch buffer, and keep the emission only if it fits.
+		var full []byte
+		fullD := d
+		if len(dst)-d < base-nextEmit+16 {
+			full, dst, d = dst, make([]byte, base-nextEmit+16), 0
+		}
+		if debug && nextEmit != base {
+			fmt.Println("EMIT", base-nextEmit, "literals. base-after:", base)
+		}
+
+		if best.rep {
+			if debug {
+				fmt.Println("REPEAT, length", best.length, "offset:", offset, "s-after:", s, "best:", best)
+			}
+			d += emitLiteral(dst[d:], src[nextEmit:base])
+			// same as `d := emitCopy(dst[d:], repeat, s-base)` but skips storing offset.
+			if best.length == 30 {
+				// Emitting these will cost 1 byte.
+				// Might as well try to find a match for the last byte.
+				best.length--
+				s--
+			}
+			d += emitRepeat(dst[d:], best.length)
+		} else {
+			lits := src[nextEmit:base]
+			if debug {
+				fmt.Println("COPY, length", best.length, "offset:", offset, "s-after:", s, "best:", best, "lits:", len(lits))
+			}
+			if len(lits) > 0 {
+				if offset <= maxCopy2Offset {
+					// 1-2 byte offsets
+					if len(lits) > maxCopy2Lits || offset < 64 || (offset <= 1024 && best.length > copy2LitMaxLen) {
+						d += emitLiteral(dst[d:], lits)
+						if best.length > 18 && best.length <= 64 && offset >= 64 {
+							// Size is equal.
+							// Prefer Copy2, since it decodes faster
+							d += encodeCopy2(dst[d:], offset, best.length)
+						} else {
+							if best.length == 19 {
+								best.length--
+								s--
+							}
+							d += emitCopy(dst[d:], offset, best.length)
+						}
+					} else {
+						if best.length > 11 {
+							// We are emitting remaining as a separate repeat.
+							// We might as well do a search for a better match.
+							d += emitCopyLits2(dst[d:], lits, offset, 11)
+							s = best.s + 11
+						} else {
+							d += emitCopyLits2(dst[d:], lits, offset, best.length)
+						}
+					}
+				} else {
+					// 3 byte offset
+					if best.length == 65 {
+						best.length--
+						s--
+					}
+					if len(lits) > maxCopy3Lits {
+						d += emitLiteral(dst[d:], lits)
+						d += emitCopy(dst[d:], offset, best.length)
+					} else {
+						d += emitCopyLits3(dst[d:], lits, offset, best.length)
+					}
+				}
+			} else {
+				if best.length > 18 {
+					if offset <= maxCopy2Offset {
+						if best.length <= 64 && offset >= 64 {
+							// Size is equal.
+							// Prefer Copy2, since it decodes faster
+							d += encodeCopy2(dst[d:], offset, best.length)
+						} else {
+							if offset <= maxCopy1Offset {
+								if best.length == 19 {
+									best.length--
+									s--
+								}
+							} else if best.length == 65 {
+								best.length--
+								s--
+							}
+							d += emitCopy(dst[d:], offset, best.length)
+						}
+					} else {
+						// 3 byte offset
+						if best.length == 65 {
+							best.length--
+							s--
+						}
+						d += emitCopy(dst[d:], offset, best.length)
+					}
+				} else {
+					d += emitCopy(dst[d:], offset, best.length)
+				}
+			}
+		}
+		if full != nil {
+			if fullD+d > len(full) {
+				return 0
+			}
+			copy(full[fullD:], dst[:d])
+			dst, d = full, fullD+d
+		}
+		repeat = offset
+
+		nextEmit = s
+		if s >= sLimit {
+			goto emitRemainder
+		}
+
+		if d > dstLimit {
+			// Do we have space for more, if not bail.
+			return 0
+		}
+		// Fill tables...
+		for i := startIdx; i < s; i++ {
+			cv0 := load64(src, i)
+			long0 := hash8(cv0, lTableBits)
+			short0 := hash4(cv0, sTableBits)
+			lTable[long0] = uint64(i) | lTable[long0]<<32
+			sTable[short0] = uint64(i) | sTable[short0]<<32
+		}
+		cv = load64(src, s)
+	}
+
+emitRemainder:
+	if nextEmit < len(src) {
+		// Bail if we exceed the maximum size.
+		litLen := len(src) - nextEmit
+		if d+litLen+emitLiteralSizeN(litLen) > dstLimit {
+			if debug && nextEmit != s {
+				fmt.Println("emitting would exceed dstLimit. Not compressing")
+			}
+			return 0
+		}
+		if debug && nextEmit != s {
+			fmt.Println("emitted ", len(src)-nextEmit, "literals")
+		}
+		d += emitLiteral(dst[d:], src[nextEmit:])
+	}
+	return d
+}
+
+// encodeBlockBest parses src like the function encodeBlockBest, without its size and offset limits,
+// scoring matches by their estimated size in a SIMD block.
+func (e *simdEncoder) encodeBlockBest(src []byte) {
+	const (
+		// Long hash matches.
+		lTableBits    = 20
+		maxLTableSize = 1 << lTableBits
+
+		// Short hash matches.
+		sTableBits    = 18
+		maxSTableSize = 1 << sTableBits
+
+		inputMargin = 8 + 2
+
+		// Estimated sizes in 1/16 bits.
+		escapeBits = 6 * 16
+	)
+	tokenBits, symbolBits, llBits := 4*16, 7*16, 0
+	// Up to 2 KB the operation streams are stored at 8 bits a value, and a match that splits a literal run
+	// adds a literal length. Slightly lower costs than that measure best.
+	if len(src) <= 2<<10 {
+		tokenBits, symbolBits, llBits = 7*16, 8*16, 6*16
+	}
+	// Literals cost the mean code length of src, which fits the data better than a fixed cost.
+	litBits := 8 * 16
+	if n := e.litBits(src); n+simdBlockBits+simdTableBits < 8*len(src) {
+		litBits = 16 * n / len(src)
+	}
+
+	sLimit := len(src) - inputMargin
+	var lTable *[maxLTableSize]uint64
+	if t := encBestLPool.Get(); t != nil {
+		lTable = t.(*[maxLTableSize]uint64)
+		*lTable = [maxLTableSize]uint64{}
+	} else {
+		lTable = new([maxLTableSize]uint64)
+	}
+	defer encBestLPool.Put(lTable)
+
+	var sTable *[maxSTableSize]uint64
+	if t := encBestSPool.Get(); t != nil {
+		sTable = t.(*[maxSTableSize]uint64)
+		*sTable = [maxSTableSize]uint64{}
+	} else {
+		sTable = new([maxSTableSize]uint64)
+	}
+	defer encBestSPool.Put(sTable)
+
+	nextEmit := 0
+	s := 1
+	repeat := 1
+	cv := load64(src, s)
+
+	const lowbitMask = 0xffffffff
+	getCur := func(x uint64) int {
+		return int(x & lowbitMask)
+	}
+	getPrev := func(x uint64) int {
+		return int(x >> 32)
+	}
+	const maxSkip = 64
+
+	type match struct {
+		offset  int
+		s       int
+		length  int
+		score   int
+		rep     bool
+		nextrep bool
+	}
+	var best match
+
+	// extend updates best with the match at offset, whose first n bytes the caller has checked.
+	// The checks are left to the inlined callers, since they reject most candidates.
+	// A match has too many fields to be kept in registers, so it is built from locals.
+	extend := func(offset, s, n int, rep bool) {
+		mOffset, mS, end := offset, s, offset+n
+		s += n
+		for s < len(src) {
+			if len(src)-s < 8 {
+				if src[s] == src[end] {
+					end++
+					s++
+					continue
+				}
+				break
+			}
+			if diff := load64(src, s) ^ load64(src, end); diff != 0 {
+				end += bits.TrailingZeros64(diff) >> 3
+				break
+			}
+			s += 8
+			end += 8
+		}
+		for mS > nextEmit && mOffset > 0 {
+			if src[mOffset-1] != src[mS-1] {
+				break
+			}
+			mS--
+			mOffset--
+		}
+		length := end - mOffset
+
+		// Bigger score is better.
+		// -litBits*mS is the base cost of the literals before the match.
+		score := litBits*(length-mS) - tokenBits
+		if mS-nextEmit > simdMaxLen {
+			score -= escapeBits
+		}
+		if mS > nextEmit {
+			score -= llBits
+		}
+		dist := mS - mOffset
+		if !rep {
+			score -= symbolBits + 16*max(bits.Len(uint(dist))-4, 0)
+		}
+		switch {
+		case simdSplitCost && e.noOverlap && dist < length && dist < simdMaxLen:
+			// emitLong splits the match in pieces of the offset, which doubles while more than a piece is left.
+			for o, c := dist, dist; c < length && o < simdMaxLen; c += o {
+				if length-c > o {
+					o *= 2
+					score -= symbolBits
+				}
+				score -= tokenBits
+			}
+		case dist < simdMaxLen:
+			score -= tokenBits * ((length - 1) / simdMaxLen)
+		case length > simdMaxLen:
+			score -= escapeBits
+		}
+		if !rep && score <= -litBits*mS {
+			// Eliminate if no savings, we might find a better one.
+			return
+		}
+		nextrep := false
+		if mS+length < sLimit {
+			const checkoff = 1
+			nextrep = load32(src, mS+length+checkoff) == load32(src, mOffset+length+checkoff)
+		}
+
+		if best.length != 0 {
+			if best.score != score {
+				if best.score > score {
+					return
+				}
+			} else if best.s != mS {
+				// Pick whichever starts the earliest,
+				// we can probably find a match right away
+				if best.s < mS {
+					return
+				}
+			} else if best.nextrep != nextrep {
+				// If one is a good repeat candidate, pick it.
+				if best.nextrep {
+					return
+				}
+			} else if best.offset > mOffset {
+				// Pick the smallest distance offset.
+				return
+			}
+		}
+		// By field, since a match literal is built in a temporary and copied.
+		best.offset, best.s, best.length, best.score, best.rep, best.nextrep = mOffset, mS, length, score, rep, nextrep
+	}
+	matchAt := func(offset, s int, first uint32) {
+		// Don't retest if we have the same offset.
+		if s > offset && (best.length == 0 || best.s-best.offset != s-offset) && load32(src, offset) == first {
+			extend(offset, s, 4, false)
+		}
+	}
+	matchAtRepeat := func(offset, s int, first uint32) {
+		// 2 gives close to no improvement,
+		// since it may just give 'literal -> len 2 repeat -> literal' section.
+		// which eats up the gains in overhead.
+		// 3 gives pretty consistent improvement
+		const checkbytes = 3
+		const mask = 1<<(8*checkbytes) - 1
+		// Don't retest if we already have a repeat
+		if !best.rep && load32(src, offset)&mask == first&mask {
+			extend(offset, s, checkbytes, true)
+		}
+	}
+
+	for {
+		best = match{}
+		for {
+			nextS := (s-nextEmit)>>8 + 1
+			if nextS > maxSkip {
+				nextS = s + maxSkip
+			} else {
+				nextS += s
+			}
+			if nextS > sLimit {
+				goto emitRemainder
+			}
+			hashL := hash8(cv, lTableBits)
+			hashS := hash4(cv, sTableBits)
+			candidateL := lTable[hashL]
+			candidateS := sTable[hashS]
+
+			matchAt(getCur(candidateL), s, uint32(cv))
+			matchAt(getPrev(candidateL), s, uint32(cv))
+			matchAt(getCur(candidateS), s, uint32(cv))
+			matchAt(getPrev(candidateS), s, uint32(cv))
+			matchAtRepeat(s-repeat, s, uint32(cv))
+			matchAtRepeat(s-repeat+1, s+1, uint32(cv>>8))
+
+			if best.length > 0 {
+				hashS := hash4(cv>>8, sTableBits)
+				nextShort := sTable[hashS]
+				sFwd := s + 1
+				cv := load64(src, sFwd)
+				hashL := hash8(cv, lTableBits)
+				nextLong := lTable[hashL]
+				matchAt(getCur(nextShort), sFwd, uint32(cv))
+				matchAt(getPrev(nextShort), sFwd, uint32(cv))
+				matchAt(getCur(nextLong), sFwd, uint32(cv))
+				matchAt(getPrev(nextLong), sFwd, uint32(cv))
+
+				sFwd++
+				cv = load64(src, sFwd)
+				hashL = hash8(cv, lTableBits)
+				nextLong = lTable[hashL]
+
+				matchAtRepeat(sFwd-repeat, sFwd, uint32(cv))
+				hashS = hash4(cv, sTableBits)
+				nextShort = sTable[hashS]
+				matchAt(getCur(nextShort), sFwd, uint32(cv))
+				matchAt(getPrev(nextShort), sFwd, uint32(cv))
+				matchAt(getCur(nextLong), sFwd, uint32(cv))
+				matchAt(getPrev(nextLong), sFwd, uint32(cv))
+
+				// Search for a match at best match end, see if that is better.
+				// Allow some bytes at the beginning to mismatch.
+				// Sweet spot is around 1-2 bytes, but depends on input.
+				// The skipped bytes are tested in Extend backwards,
+				// and still picked up as part of the match if they do.
+				const skipBeginning = 2
+				const skipEnd = 1
+				if sAt := best.s + best.length - skipEnd; sAt < sLimit {
+					sBack := best.s + skipBeginning - skipEnd
+					backL := best.length - skipBeginning
+					cv = load64(src, sBack)
+
+					next := lTable[hash8(load64(src, sAt), lTableBits)]
+
+					if checkAt := getCur(next) - backL; checkAt > 0 {
+						matchAt(checkAt, sBack, uint32(cv))
+					}
+					if checkAt := getPrev(next) - backL; checkAt > 0 {
+						matchAt(checkAt, sBack, uint32(cv))
+					}
+					// Quite small gain, but generally a benefit on very compressible material.
+					next = sTable[hash4(load64(src, sAt), sTableBits)]
+					if checkAt := getCur(next) - backL; checkAt > 0 {
+						matchAt(checkAt, sBack, uint32(cv))
+					}
+					if checkAt := getPrev(next) - backL; checkAt > 0 {
+						matchAt(checkAt, sBack, uint32(cv))
+					}
+				}
+			}
+
+			lTable[hashL] = uint64(s) | candidateL<<32
+			sTable[hashS] = uint64(s) | candidateS<<32
+
+			if best.length > 0 {
+				break
+			}
+
+			cv = load64(src, nextS)
+			s = nextS
+		}
+		startIdx := s + 1
+		s = best.s
+		base := s
+		offset := s - best.offset
+		s += best.length
+		n := best.length
+		if offset < simdMaxLen && n > 2*simdMaxLen {
+			n = simdMaxLen
+		}
+		if best.rep {
+			e.emitRepeatLits(src[nextEmit:base], n)
+		} else {
+			e.emitCopyLits(src[nextEmit:base], offset, n)
+		}
+		if n < best.length {
+			// Matches over 32 bytes need an offset of at least 32. A multiple of a shorter period is one,
+			// so the rest takes operations of up to 288 bytes instead of 32.
+			offset *= (simdMaxLen + offset - 1) / offset
+			e.emitCopy(offset, best.length-n)
+		}
+		repeat = e.rep
+
+		nextEmit = s
+		if s >= sLimit {
+			goto emitRemainder
+		}
+		for i := startIdx; i < s; i++ {
+			cv0 := load64(src, i)
+			long0 := hash8(cv0, lTableBits)
+			short0 := hash4(cv0, sTableBits)
+			lTable[long0] = uint64(i) | lTable[long0]<<32
+			sTable[short0] = uint64(i) | sTable[short0]<<32
+		}
+		cv = load64(src, s)
+	}
+
+emitRemainder:
+	if nextEmit < len(src) {
+		e.emitLiterals(src[nextEmit:])
+	}
+}
+
+// emitCopySize returns the size to encode the offset+length
+//
+// It assumes that:
+//
+//	1 <= offset && offset <= math.MaxUint32
+//	4 <= length && length <= 1 << 24
+func emitCopySize(offset, length int) int {
+	if offset > 65536+63 {
+		// 3 Byte offset + Variable length (base length 4).
+		length -= 64 // Base is free. We can add 64 for free.
+		if length <= 0 {
+			return 4
+		}
+		return 4 + (bits.Len(uint(length))+7)/8
+	}
+
+	// Offset no more than 2 bytes.
+	if offset <= 1024 {
+		if length <= 18 {
+			// Emit up to 18 bytes with short offset.
+			return 2
+		}
+		if length < 18+256 {
+			return 3
+		}
+		// Worst case we have to emit a repeat for the rest
+		return 2 + emitRepeatSize(length-18)
+	}
+	// 2 byte offset + Variable length (base length 4).
+	return emitCopy2Size(length)
+}
+
+// emitRepeatSize returns the number of bytes required to encode a repeat.
+// Length must be at least 1 and < 1<<24
+func emitRepeatSize(length int) int {
+	if length <= 0 {
+		return 0
+	}
+
+	if length <= 29 {
+		return 1
+	}
+	length -= 29
+	if length <= 256 {
+		return 2
+	}
+	if length <= 65536 {
+		return 3
+	}
+	return 4
+}
+
+// emitCopy2Size returns the number of bytes required to encode a copy2.
+// Length must be less than 1<<24
+func emitCopy2Size(length int) int {
+	length -= 4
+
+	if length <= 60 {
+		// Length inside tag.
+		return 3
+	}
+	length -= 60
+	if length < 256 {
+		// Length in 1 byte.
+		return 4
+	}
+	if length < 65536 {
+		// Length in 2 bytes.
+		return 5
+	}
+	// Length in 3 bytes.
+	return 6
+}
